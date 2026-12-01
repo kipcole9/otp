@@ -35,10 +35,16 @@
 #include "erl_unicode.h"
 #include "erl_unicode_normalize.h"
 
+/* The lookup algorithm for UTF-8 needs a byte shuffle. On x86 that is
+ * SSSE3, which is not part of the x86-64 baseline. */
 #if (defined(__ARM_NEON) && defined(__aarch64__)) || defined(_M_ARM64)
 #  include <arm_neon.h>
 #  define ERTS_HAVE_UTF8_SIMD 1
 #  define ERTS_UTF8_SIMD_NEON 1
+#elif defined(__SSSE3__)
+#  include <tmmintrin.h>
+#  define ERTS_HAVE_UTF8_SIMD 1
+#  define ERTS_UTF8_SIMD_SSSE3 1
 #else
 #  define ERTS_HAVE_UTF8_SIMD 0
 #endif
@@ -924,11 +930,11 @@ BIF_RETTYPE unicode_bin_is_7bit_1(BIF_ALIST_1)
  * point boundary at or before the first error. The caller passes the
  * rest to erts_analyze_utf8() to find out what the error is.
  *
- * On 64-bit platforms we use a shift-based DFA in plain C. On AArch64
- * we first validate whole 64-byte blocks with the lookup algorithm of
- * Keiser and Lemire, ported from simdjson and simdutf, and leave the
- * rest to the DFA. Both are fast because they do not branch on the
- * data.
+ * On 64-bit platforms we use a shift-based DFA in plain C. Where the
+ * compiler targets NEON or SSSE3, we first validate whole 64-byte
+ * blocks with the lookup algorithm of Keiser and Lemire, ported from
+ * simdjson and simdutf, and leave the rest to the DFA. Both are fast
+ * because they do not branch on the data.
  *
  * References:
  *    Per Vognsen, "Shift-based DFAs"
@@ -1163,9 +1169,12 @@ static Uint utf8_dfa_valid_prefix(const byte *bytes, Uint size, Uint pos)
 #define UTF8_CARRY (UTF8_TOO_SHORT | UTF8_TOO_LONG | UTF8_TWO_CONTS)
 
 /*
- * A vector of 16 bytes and its operations. The operations are named
- * after the methods of the simd8 class in simdjson, and are ported
- * from include/simdjson/arm64/simd.h.
+ * A vector of 16 bytes and its operations, for each instruction set.
+ * The operations are named after the methods of the simd8 class in
+ * simdjson, and are ported from:
+ *
+ *    include/simdjson/arm64/simd.h
+ *    include/simdjson/westmere/simd.h
  */
 #if defined(ERTS_UTF8_SIMD_NEON)
 
@@ -1185,6 +1194,27 @@ typedef uint8x16_t Utf8Vec;
     (vmaxvq_u32(vreinterpretq_u32_u8(A)) != 0)
 #define UTF8_VEC_IS_ASCII(A)                                            \
     (!UTF8_VEC_ANY_BITS_SET_ANYWHERE(vandq_u8(A, vdupq_n_u8(0x80))))
+
+#elif defined(ERTS_UTF8_SIMD_SSSE3)
+
+typedef __m128i Utf8Vec;
+
+#define UTF8_VEC_LOAD(Bytes) _mm_loadu_si128((const __m128i *) (Bytes))
+#define UTF8_VEC_SPLAT(Byte) _mm_set1_epi8((char) (Byte))
+#define UTF8_VEC_OR(A, B) _mm_or_si128(A, B)
+#define UTF8_VEC_AND(A, B) _mm_and_si128(A, B)
+#define UTF8_VEC_XOR(A, B) _mm_xor_si128(A, B)
+#define UTF8_VEC_SHR4(A)                                                \
+    _mm_and_si128(_mm_srli_epi16(A, 4), _mm_set1_epi8(0x0F))
+#define UTF8_VEC_LOOKUP_16(Table, A)                                    \
+    _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (Table)), A)
+#define UTF8_VEC_PREV(A, Prev, N) _mm_alignr_epi8(A, Prev, 16 - (N))
+#define UTF8_VEC_SATURATING_SUB(A, B) _mm_subs_epu8(A, B)
+#define UTF8_VEC_GT_BITS(A, B) _mm_subs_epu8(A, B)
+/* The original uses _mm_testz_si128() here, which needs SSE4.1. */
+#define UTF8_VEC_ANY_BITS_SET_ANYWHERE(A)                               \
+    (_mm_movemask_epi8(_mm_cmpeq_epi8(A, _mm_setzero_si128())) != 0xFFFF)
+#define UTF8_VEC_IS_ASCII(A) (_mm_movemask_epi8(A) == 0)
 
 #endif
 
@@ -1244,10 +1274,11 @@ static ERTS_INLINE Utf8Vec utf8_simd_check_special_cases(Utf8Vec input,
     return UTF8_VEC_AND(UTF8_VEC_AND(byte_1_high, byte_1_low), byte_2_high);
 }
 
-/* Port of must_be_2_3_continuation() in src/arm64.cpp of simdjson. The
- * high bit is set for each byte that must be the second or third
- * continuation byte of a sequence: the byte two back is at least E0,
- * or the byte three back is at least F0. */
+/* Port of must_be_2_3_continuation() in src/arm64.cpp and
+ * src/westmere.cpp of simdjson. The high bit is set for each byte that
+ * must be the second or third continuation byte of a sequence: the
+ * byte two back is at least E0, or the byte three back is at least
+ * F0. */
 static ERTS_INLINE Utf8Vec utf8_simd_must_be_2_3_continuation(Utf8Vec prev2,
                                                               Utf8Vec prev3)
 {
