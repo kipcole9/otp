@@ -908,6 +908,223 @@ BIF_RETTYPE unicode_bin_is_7bit_1(BIF_ALIST_1)
     BIF_RET(ret);
 }
 
+/*
+ * Fast validation of UTF-8.
+ *
+ * utf8_valid_prefix() returns the number of bytes at the start of a
+ * buffer that we know to be valid UTF-8: all of them, or else a code
+ * point boundary at or before the first error. The caller passes the
+ * rest to erts_analyze_utf8() to find out what the error is.
+ *
+ * On 64-bit platforms we use a shift-based DFA in plain C. It is fast
+ * because it does not branch on the data.
+ *
+ * References:
+ *    Per Vognsen, "Shift-based DFAs"
+ *    https://gist.github.com/pervognsen/218ea17743e1442e59bb60d29b1aa725
+ *
+ *    "A Better UTF-8 Automaton", for the SYNC state and the parallel
+ *    chains
+ *    https://orlp.net/blog/utf8-dfa/
+ */
+
+#if defined(ARCH_64)
+
+/*
+ * The states. A state is the bit offset at which a table entry holds
+ * the transition from that state, so UTF8_DFA_STEP() is a table lookup
+ * and a shift. The lookup does not depend on the state, so a step only
+ * waits for the shift of the step before it.
+ *
+ * An offset takes six bits, so there is room for ten states. ERR is
+ * 0, so every transition that we do not define leads to ERR.
+ */
+#define UTF8_S_ERR   0  /* Invalid */
+#define UTF8_S_ACC   6  /* Between code points */
+#define UTF8_S_C1   12  /* One continuation byte to come */
+#define UTF8_S_C2   18  /* Two continuation bytes to come */
+#define UTF8_S_C3   24  /* Three continuation bytes to come */
+#define UTF8_S_E0   30  /* After E0: A0..BF, then one more */
+#define UTF8_S_ED   36  /* After ED: 80..9F, then one more */
+#define UTF8_S_F0   42  /* After F0: 90..BF, then two more */
+#define UTF8_S_F4   48  /* After F4: 80..8F, then two more */
+#define UTF8_S_SYNC 54  /* Like ACC, but also accepts continuation bytes */
+
+#define UTF8_GO(From, To) (((Uint64) (To)) << (From))
+
+/* A byte that can only be the first byte of a code point. */
+#define UTF8_FIRST(To)                                                  \
+    (UTF8_GO(UTF8_S_ACC, To) | UTF8_GO(UTF8_S_SYNC, To))
+
+/* A continuation byte. After E0, ED, F0 and F4 only part of the range
+ * 80..BF is allowed as the second byte. From3 is the state, E0 or ED,
+ * that allows this byte. From4 is the state, F0 or F4, that allows it. */
+#define UTF8_CONT(From3, From4)                                         \
+    (UTF8_GO(UTF8_S_C1, UTF8_S_ACC) | UTF8_GO(UTF8_S_C2, UTF8_S_C1) |   \
+     UTF8_GO(UTF8_S_C3, UTF8_S_C2) | UTF8_GO(UTF8_S_SYNC, UTF8_S_SYNC) | \
+     UTF8_GO(From3, UTF8_S_C1) | UTF8_GO(From4, UTF8_S_C2))
+
+/*
+ * The table entries, one for each range of bytes in Table 3-7,
+ * "Well-Formed UTF-8 Byte Sequences", of the Unicode Standard:
+ * https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-3/#G27506
+ */
+#define UTF8_B_00_7F UTF8_FIRST(UTF8_S_ACC)
+#define UTF8_B_80_8F UTF8_CONT(UTF8_S_ED, UTF8_S_F4)
+#define UTF8_B_90_9F UTF8_CONT(UTF8_S_ED, UTF8_S_F0)
+#define UTF8_B_A0_BF UTF8_CONT(UTF8_S_E0, UTF8_S_F0)
+#define UTF8_B_C2_DF UTF8_FIRST(UTF8_S_C1)
+#define UTF8_B_E0    UTF8_FIRST(UTF8_S_E0)
+#define UTF8_B_E1_EF UTF8_FIRST(UTF8_S_C2)  /* Except ED */
+#define UTF8_B_ED    UTF8_FIRST(UTF8_S_ED)
+#define UTF8_B_F0    UTF8_FIRST(UTF8_S_F0)
+#define UTF8_B_F1_F3 UTF8_FIRST(UTF8_S_C3)
+#define UTF8_B_F4    UTF8_FIRST(UTF8_S_F4)
+#define UTF8_B_NEVER ((Uint64) 0)           /* C0, C1 and F5..FF */
+
+/* Repeat a table entry. */
+#define UTF8_X2(W) W, W
+#define UTF8_X4(W) UTF8_X2(W), UTF8_X2(W)
+#define UTF8_X8(W) UTF8_X4(W), UTF8_X4(W)
+#define UTF8_X16(W) UTF8_X8(W), UTF8_X8(W)
+#define UTF8_X32(W) UTF8_X16(W), UTF8_X16(W)
+#define UTF8_X64(W) UTF8_X32(W), UTF8_X32(W)
+
+static const Uint64 utf8_dfa[256] = {
+    /* 00..7F */ UTF8_X64(UTF8_B_00_7F), UTF8_X64(UTF8_B_00_7F),
+    /* 80..8F */ UTF8_X16(UTF8_B_80_8F),
+    /* 90..9F */ UTF8_X16(UTF8_B_90_9F),
+    /* A0..BF */ UTF8_X32(UTF8_B_A0_BF),
+    /* C0..C1 */ UTF8_X2(UTF8_B_NEVER),
+    /* C2..DF */ UTF8_X2(UTF8_B_C2_DF), UTF8_X4(UTF8_B_C2_DF),
+                 UTF8_X8(UTF8_B_C2_DF), UTF8_X16(UTF8_B_C2_DF),
+    /* E0     */ UTF8_B_E0,
+    /* E1..EC */ UTF8_X8(UTF8_B_E1_EF), UTF8_X4(UTF8_B_E1_EF),
+    /* ED     */ UTF8_B_ED,
+    /* EE..EF */ UTF8_X2(UTF8_B_E1_EF),
+    /* F0     */ UTF8_B_F0,
+    /* F1..F3 */ UTF8_X2(UTF8_B_F1_F3), UTF8_B_F1_F3,
+    /* F4     */ UTF8_B_F4,
+    /* F5..FF */ UTF8_X8(UTF8_B_NEVER), UTF8_X2(UTF8_B_NEVER), UTF8_B_NEVER
+};
+
+#define UTF8_DFA_STEP(State, Byte) (utf8_dfa[(Byte)] >> ((State) & 63))
+#define UTF8_DFA_IS(State, Which) (((State) & 63) == (Which))
+
+/*
+ * We walk each block with UTF8_DFA_CHAINS chains of UTF8_DFA_STEPS
+ * steps. The CPU can run the chains in parallel. The first chain
+ * starts in the state that the previous block ended in. The others
+ * start in SYNC, four bytes before the end of the chain before them.
+ * The earlier chain validates those four bytes. No code point is
+ * longer than four bytes, so one starts among them, and from there on
+ * the later chain is in the same state as the earlier one.
+ */
+#define UTF8_DFA_CHAINS 3
+#define UTF8_DFA_STEPS 24
+#define UTF8_DFA_STRIDE (UTF8_DFA_STEPS - 4)
+#define UTF8_DFA_BLOCK (UTF8_DFA_CHAINS * UTF8_DFA_STRIDE + 4)
+
+#define UTF8_HIGH_BITS UWORD_CONSTANT(0x8080808080808080)
+
+static ERTS_INLINE Uint64 utf8_word(const byte *bytes)
+{
+    Uint64 word;
+
+    sys_memcpy(&word, bytes, sizeof(word));
+    return word;
+}
+
+/* Returns a code point boundary at or before `pos`. The bytes before
+ * `pos` must be valid, but may end in the middle of a sequence. If
+ * they end with a multi-byte sequence, we step back to its start,
+ * whether or not it is complete. */
+static ERTS_INLINE Uint utf8_boundary(const byte *bytes, Uint pos)
+{
+    Uint boundary = pos;
+
+    while (boundary > 0 && pos - boundary < 3 &&
+           (bytes[boundary - 1] & 0xC0) == 0x80) {
+        boundary--;
+    }
+    if (boundary > 0 && bytes[boundary - 1] >= 0xC0) {
+        boundary--;
+    }
+    return boundary;
+}
+
+/* Validates the buffer from `pos`. `pos` must be a code point boundary
+ * with only valid UTF-8 before it. Returns the length of the valid
+ * prefix, as utf8_valid_prefix() does. */
+static Uint utf8_dfa_valid_prefix(const byte *bytes, Uint size, Uint pos)
+{
+    Uint64 state = UTF8_S_ACC;
+    Uint i;
+
+    ERTS_CT_ASSERT(UTF8_DFA_CHAINS == 3 && UTF8_DFA_BLOCK % 8 == 0);
+
+    while (size - pos >= UTF8_DFA_BLOCK) {
+        const byte *block = bytes + pos;
+        Uint64 chain0 = state;
+        Uint64 chain1 = UTF8_S_SYNC;
+        Uint64 chain2 = UTF8_S_SYNC;
+        Uint64 high_bits = 0;
+
+        /* Skip the block if it is all ASCII. We test the whole block
+         * at once to get a branch that is easy to predict: text tends
+         * to be either ASCII or not for long stretches. */
+        for (i = 0; i < UTF8_DFA_BLOCK; i += 8) {
+            high_bits |= utf8_word(block + i);
+        }
+        if (!(high_bits & UTF8_HIGH_BITS) && UTF8_DFA_IS(state, UTF8_S_ACC)) {
+            pos += UTF8_DFA_BLOCK;
+            continue;
+        }
+
+        for (i = 0; i < UTF8_DFA_STEPS; i++) {
+            chain0 = UTF8_DFA_STEP(chain0, block[i]);
+            chain1 = UTF8_DFA_STEP(chain1, block[UTF8_DFA_STRIDE + i]);
+            chain2 = UTF8_DFA_STEP(chain2, block[2 * UTF8_DFA_STRIDE + i]);
+        }
+        if (UTF8_DFA_IS(chain0, UTF8_S_ERR) ||
+            UTF8_DFA_IS(chain1, UTF8_S_ERR) ||
+            UTF8_DFA_IS(chain2, UTF8_S_ERR)) {
+            return utf8_boundary(bytes, pos);
+        }
+        state = chain2;
+        pos += UTF8_DFA_BLOCK;
+    }
+
+    /* Less than a block is left. The DFA never leaves ERR, so we only
+     * need to check the state after the last byte. */
+    i = pos;
+    if (UTF8_DFA_IS(state, UTF8_S_ACC)) {
+        while (size - i >= 8 && !(utf8_word(bytes + i) & UTF8_HIGH_BITS)) {
+            i += 8;
+        }
+    }
+    for (; i < size; i++) {
+        state = UTF8_DFA_STEP(state, bytes[i]);
+    }
+    return UTF8_DFA_IS(state, UTF8_S_ACC) ? size : utf8_boundary(bytes, pos);
+}
+
+static Uint utf8_valid_prefix(const byte *bytes, Uint size)
+{
+    return utf8_dfa_valid_prefix(bytes, size, 0);
+}
+
+#else /* !ARCH_64 */
+
+/* The DFA needs fast shifts of 64-bit words, so on 32-bit platforms we
+ * leave the whole buffer to erts_analyze_utf8(). */
+static ERTS_INLINE Uint utf8_valid_prefix(const byte *bytes, Uint size)
+{
+    return 0;
+}
+
+#endif /* ARCH_64 */
+
 static int is_valid_utf8(Eterm orig_bin)
 {
     const byte *temp_alloc = NULL, *bytes;
@@ -917,9 +1134,14 @@ static int is_valid_utf8(Eterm orig_bin)
     if (bytes != NULL) {
         ERTS_DECLARE_DUMMY(const byte *endpos);
         ERTS_DECLARE_DUMMY(Uint numchar);
-        int ret;
+        Uint valid = utf8_valid_prefix(bytes, size);
+        int ret = ERTS_UTF8_OK;
 
-        ret = erts_analyze_utf8(bytes, size, &endpos, &numchar, NULL);
+        /* Let erts_analyze_utf8() handle what we could not validate. */
+        if (valid < size) {
+            ret = erts_analyze_utf8(bytes + valid, size - valid,
+                                    &endpos, &numchar, NULL);
+        }
 
         erts_free_aligned_binary_bytes(temp_alloc);
         return ret == ERTS_UTF8_OK;
