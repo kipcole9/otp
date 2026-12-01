@@ -44,7 +44,8 @@
          is_whitespace/1,
          category/1,
          is_id/1,
-         incomplete_utf32_to_latin1/1
+         incomplete_utf32_to_latin1/1,
+         valid_utf8_binaries/1
         ]).
 
 suite() ->
@@ -62,7 +63,8 @@ all() ->
      bin_is_7bit,
      {group, classify},
      error_info,
-     incomplete_utf32_to_latin1].
+     incomplete_utf32_to_latin1,
+     valid_utf8_binaries].
 
 groups() -> 
     [{binaries_errors,[parallel],
@@ -1428,6 +1430,76 @@ list_to_x_bsyntax({utf32,big},L,Enc) ->
 list_to_x_bsyntax({utf32,little},L,Enc) ->
     list_to_utf32_little_bsyntax(L,Enc).
 
+
+%% Test that unicode:characters_to_binary/1,2 accepts the same binaries
+%% as binary matching does, and gives the same result for an invalid
+%% binary as when the binary is in a list. The emulator validates
+%% binaries in blocks of 64 bytes and looks up to three bytes back, so
+%% we place every sequence at every offset in more than two blocks.
+valid_utf8_binaries(Config) when is_list(Config) ->
+    %% The first and last byte of every range of bytes that UTF-8
+    %% treats differently. We test every sequence of up to four of
+    %% them.
+    Bytes = [16#00,16#7F,16#80,16#8F,16#90,16#9F,16#A0,16#BF,
+             16#C0,16#C1,16#C2,16#DF,16#E0,16#E1,16#EC,16#ED,
+             16#EE,16#EF,16#F0,16#F1,16#F3,16#F4,16#F5,16#FF],
+    Seqs1 = [<<A>> || A <- Bytes],
+    Seqs2 = [<<S/binary,A>> || S <- Seqs1, A <- Bytes],
+    Seqs3 = [<<S/binary,A>> || S <- Seqs2, A <- Bytes],
+    Seqs4 = [<<S/binary,A>> || S <- Seqs3, A <- Bytes],
+    lists:foreach(fun valid_utf8_binary/1,
+                  [<<>>] ++ Seqs1 ++ Seqs2 ++ Seqs3 ++ Seqs4),
+
+    %% At every offset we only test the sequences of up to two bytes,
+    %% so add some longer ones.
+    Longer = [<<16#ED,16#9F,16#BF>>, <<16#ED,16#A0,16#80>>,
+              <<16#E0,16#9F,16#BF>>, <<16#E0,16#A0,16#80>>,
+              <<16#EF,16#BF,16#BF>>, <<16#E1,16#80,$a>>,
+              <<16#F0,16#8F,16#BF,16#BF>>, <<16#F0,16#90,16#80,16#80>>,
+              <<16#F4,16#8F,16#BF,16#BF>>, <<16#F4,16#90,16#80,16#80>>,
+              <<16#F1,16#80,16#80>>, <<16#F1,16#80,16#80,$a>>,
+              <<16#F1,16#80,16#80,16#80,16#80>>,
+              <<16#80,16#80,16#80,16#80>>],
+    Paddings = [<<"a">>, <<"é"/utf8>>, <<"世"/utf8>>, <<"😀"/utf8>>],
+    Tails = [binary:copy(<<"世"/utf8>>, 50), binary:copy(<<"b">>, 150)],
+    _ = [valid_utf8_binary(<<(utf8_padding(Padding, Offset))/binary,
+                             Seq/binary, Tail/binary>>)
+         || Seq <- [<<>>] ++ Seqs1 ++ Seqs2 ++ Longer,
+            Padding <- Paddings,
+            Tail <- Tails,
+            Offset <- lists:seq(0, 140)],
+    ok.
+
+%% Returns Size bytes of valid UTF-8: as many copies of Padding as fit,
+%% followed by ASCII.
+utf8_padding(Padding, Size) ->
+    Copies = Size div byte_size(Padding),
+    Rest = Size - Copies * byte_size(Padding),
+    <<(binary:copy(Padding, Copies))/binary,
+      (binary:copy(<<"a">>, Rest))/binary>>.
+
+valid_utf8_binary(Bin) ->
+    Result = unicode:characters_to_binary(Bin),
+    case is_utf8(Bin) of
+        true ->
+            Bin = Result;
+        false ->
+            %% A list with more than one element is converted by other
+            %% code, so the results must agree.
+            {Tag,Valid,Rest} = Result,
+            {Tag,Valid,ListRest} = unicode:characters_to_binary([Bin,<<>>]),
+            true = Tag =:= error orelse Tag =:= incomplete,
+            true = is_utf8(Valid),
+            Bin = <<Valid/binary,(iolist_to_binary(Rest))/binary>>,
+            Bin = <<Valid/binary,(iolist_to_binary(ListRest))/binary>>
+    end,
+    %% The result must be the same for an unaligned binary.
+    Result = unicode:characters_to_binary(make_unaligned(Bin)),
+    ok.
+
+is_utf8(<<_/utf8,T/binary>>) -> is_utf8(T);
+is_utf8(<<>>) -> true;
+is_utf8(_) -> false.
 
 make_unaligned(Bin) when is_binary(Bin) ->
     erts_debug:unaligned_bitstring(Bin, 3).
