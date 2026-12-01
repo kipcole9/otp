@@ -35,6 +35,14 @@
 #include "erl_unicode.h"
 #include "erl_unicode_normalize.h"
 
+#if (defined(__ARM_NEON) && defined(__aarch64__)) || defined(_M_ARM64)
+#  include <arm_neon.h>
+#  define ERTS_HAVE_UTF8_SIMD 1
+#  define ERTS_UTF8_SIMD_NEON 1
+#else
+#  define ERTS_HAVE_UTF8_SIMD 0
+#endif
+
 
 typedef struct _restart_context {
     byte *bytes;
@@ -916,8 +924,11 @@ BIF_RETTYPE unicode_bin_is_7bit_1(BIF_ALIST_1)
  * point boundary at or before the first error. The caller passes the
  * rest to erts_analyze_utf8() to find out what the error is.
  *
- * On 64-bit platforms we use a shift-based DFA in plain C. It is fast
- * because it does not branch on the data.
+ * On 64-bit platforms we use a shift-based DFA in plain C. On AArch64
+ * we first validate whole 64-byte blocks with the lookup algorithm of
+ * Keiser and Lemire, ported from simdjson and simdutf, and leave the
+ * rest to the DFA. Both are fast because they do not branch on the
+ * data.
  *
  * References:
  *    Per Vognsen, "Shift-based DFAs"
@@ -926,6 +937,14 @@ BIF_RETTYPE unicode_bin_is_7bit_1(BIF_ALIST_1)
  *    "A Better UTF-8 Automaton", for the SYNC state and the parallel
  *    chains
  *    https://orlp.net/blog/utf8-dfa/
+ *
+ *    John Keiser and Daniel Lemire, "Validating UTF-8 In Less Than
+ *    One Instruction Per Byte", Software: Practice and Experience
+ *    51(5), 2021
+ *    https://arxiv.org/abs/2010.03090
+ *
+ *    https://github.com/simdjson/simdjson
+ *    https://github.com/simdutf/simdutf
  */
 
 #if defined(ARCH_64)
@@ -1109,9 +1128,228 @@ static Uint utf8_dfa_valid_prefix(const byte *bytes, Uint size, Uint pos)
     return UTF8_DFA_IS(state, UTF8_S_ACC) ? size : utf8_boundary(bytes, pos);
 }
 
+#if ERTS_HAVE_UTF8_SIMD
+
+/*
+ * The lookup algorithm, ported from simdjson and simdutf:
+ *
+ *    src/generic/stage1/utf8_lookup4_algorithm.h
+ *    in https://github.com/simdjson/simdjson
+ *
+ *    src/generic/utf8_validation/utf8_lookup4_algorithm.h
+ *    in https://github.com/simdutf/simdutf
+ *
+ * Each function is named after the function it is ported from, with a
+ * utf8_simd_ prefix, and does the same steps in the same order. The
+ * tables, error bits and variables keep their names. The methods of
+ * the simd8 class are the UTF8_VEC_ macros below.
+ *
+ * We differ from the original in two ways:
+ * - We test for errors after every block, not once at the end, to
+ *   know which block the first error is in.
+ * - We only validate whole blocks, so there is no check_eof().
+ */
+
+/* Errors that can be detected from a byte and the byte before it. */
+#define UTF8_TOO_SHORT      0x01 /* A lead byte, then no continuation */
+#define UTF8_TOO_LONG       0x02 /* ASCII, then a continuation */
+#define UTF8_OVERLONG_3     0x04 /* E0, then 80..9F */
+#define UTF8_TOO_LARGE      0x08 /* F4, then 90..BF, or F5..FF */
+#define UTF8_SURROGATE      0x10 /* ED, then A0..BF */
+#define UTF8_OVERLONG_2     0x20 /* C0 or C1 */
+#define UTF8_TOO_LARGE_1000 0x40 /* F5..FF, then 80..8F */
+#define UTF8_OVERLONG_4     0x40 /* F0, then 80..8F */
+#define UTF8_TWO_CONTS      0x80 /* A continuation, then another */
+#define UTF8_CARRY (UTF8_TOO_SHORT | UTF8_TOO_LONG | UTF8_TWO_CONTS)
+
+/*
+ * A vector of 16 bytes and its operations. The operations are named
+ * after the methods of the simd8 class in simdjson, and are ported
+ * from include/simdjson/arm64/simd.h.
+ */
+#if defined(ERTS_UTF8_SIMD_NEON)
+
+typedef uint8x16_t Utf8Vec;
+
+#define UTF8_VEC_LOAD(Bytes) vld1q_u8(Bytes)
+#define UTF8_VEC_SPLAT(Byte) vdupq_n_u8(Byte)
+#define UTF8_VEC_OR(A, B) vorrq_u8(A, B)
+#define UTF8_VEC_AND(A, B) vandq_u8(A, B)
+#define UTF8_VEC_XOR(A, B) veorq_u8(A, B)
+#define UTF8_VEC_SHR4(A) vshrq_n_u8(A, 4)
+#define UTF8_VEC_LOOKUP_16(Table, A) vqtbl1q_u8(vld1q_u8(Table), A)
+#define UTF8_VEC_PREV(A, Prev, N) vextq_u8(Prev, A, 16 - (N))
+#define UTF8_VEC_SATURATING_SUB(A, B) vqsubq_u8(A, B)
+#define UTF8_VEC_GT_BITS(A, B) vcgtq_u8(A, B)
+#define UTF8_VEC_ANY_BITS_SET_ANYWHERE(A)                               \
+    (vmaxvq_u32(vreinterpretq_u32_u8(A)) != 0)
+#define UTF8_VEC_IS_ASCII(A)                                            \
+    (!UTF8_VEC_ANY_BITS_SET_ANYWHERE(vandq_u8(A, vdupq_n_u8(0x80))))
+
+#endif
+
+/* Port of check_special_cases(). Each table maps a nibble of the
+ * previous byte or of the byte itself to the errors that are possible
+ * with it. An error has occurred where all three lookups allow it. */
+static ERTS_INLINE Utf8Vec utf8_simd_check_special_cases(Utf8Vec input,
+                                                         Utf8Vec prev1)
+{
+    static const byte byte_1_high_table[16] = {
+        UTF8_TOO_LONG, UTF8_TOO_LONG, UTF8_TOO_LONG, UTF8_TOO_LONG,
+        UTF8_TOO_LONG, UTF8_TOO_LONG, UTF8_TOO_LONG, UTF8_TOO_LONG,
+        UTF8_TWO_CONTS, UTF8_TWO_CONTS, UTF8_TWO_CONTS, UTF8_TWO_CONTS,
+        UTF8_TOO_SHORT | UTF8_OVERLONG_2,
+        UTF8_TOO_SHORT,
+        UTF8_TOO_SHORT | UTF8_OVERLONG_3 | UTF8_SURROGATE,
+        UTF8_TOO_SHORT | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000 | UTF8_OVERLONG_4
+    };
+    static const byte byte_1_low_table[16] = {
+        UTF8_CARRY | UTF8_OVERLONG_3 | UTF8_OVERLONG_2 | UTF8_OVERLONG_4,
+        UTF8_CARRY | UTF8_OVERLONG_2,
+        UTF8_CARRY,
+        UTF8_CARRY,
+        UTF8_CARRY | UTF8_TOO_LARGE,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000 | UTF8_SURROGATE,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000,
+        UTF8_CARRY | UTF8_TOO_LARGE | UTF8_TOO_LARGE_1000
+    };
+    static const byte byte_2_high_table[16] = {
+        UTF8_TOO_SHORT, UTF8_TOO_SHORT, UTF8_TOO_SHORT, UTF8_TOO_SHORT,
+        UTF8_TOO_SHORT, UTF8_TOO_SHORT, UTF8_TOO_SHORT, UTF8_TOO_SHORT,
+        UTF8_TOO_LONG | UTF8_OVERLONG_2 | UTF8_TWO_CONTS | UTF8_OVERLONG_3 |
+            UTF8_TOO_LARGE_1000 | UTF8_OVERLONG_4,
+        UTF8_TOO_LONG | UTF8_OVERLONG_2 | UTF8_TWO_CONTS | UTF8_OVERLONG_3 |
+            UTF8_TOO_LARGE,
+        UTF8_TOO_LONG | UTF8_OVERLONG_2 | UTF8_TWO_CONTS | UTF8_SURROGATE |
+            UTF8_TOO_LARGE,
+        UTF8_TOO_LONG | UTF8_OVERLONG_2 | UTF8_TWO_CONTS | UTF8_SURROGATE |
+            UTF8_TOO_LARGE,
+        UTF8_TOO_SHORT, UTF8_TOO_SHORT, UTF8_TOO_SHORT, UTF8_TOO_SHORT
+    };
+    Utf8Vec byte_1_high = UTF8_VEC_LOOKUP_16(byte_1_high_table,
+                                             UTF8_VEC_SHR4(prev1));
+    Utf8Vec byte_1_low = UTF8_VEC_LOOKUP_16(
+        byte_1_low_table, UTF8_VEC_AND(prev1, UTF8_VEC_SPLAT(0x0F)));
+    Utf8Vec byte_2_high = UTF8_VEC_LOOKUP_16(byte_2_high_table,
+                                             UTF8_VEC_SHR4(input));
+
+    return UTF8_VEC_AND(UTF8_VEC_AND(byte_1_high, byte_1_low), byte_2_high);
+}
+
+/* Port of must_be_2_3_continuation() in src/arm64.cpp of simdjson. The
+ * high bit is set for each byte that must be the second or third
+ * continuation byte of a sequence: the byte two back is at least E0,
+ * or the byte three back is at least F0. */
+static ERTS_INLINE Utf8Vec utf8_simd_must_be_2_3_continuation(Utf8Vec prev2,
+                                                              Utf8Vec prev3)
+{
+    Utf8Vec is_third_byte =
+        UTF8_VEC_SATURATING_SUB(prev2, UTF8_VEC_SPLAT(0xE0 - 0x80));
+    Utf8Vec is_fourth_byte =
+        UTF8_VEC_SATURATING_SUB(prev3, UTF8_VEC_SPLAT(0xF0 - 0x80));
+
+    return UTF8_VEC_OR(is_third_byte, is_fourth_byte);
+}
+
+/* Port of check_multibyte_lengths(). The TWO_CONTS bit in `sc` is set
+ * where a continuation byte follows another. That is correct only
+ * where must_be_2_3_continuation() says so, and the exclusive or
+ * leaves the bit set where the two disagree. */
+static ERTS_INLINE Utf8Vec
+utf8_simd_check_multibyte_lengths(Utf8Vec input, Utf8Vec prev_input,
+                                  Utf8Vec sc)
+{
+    Utf8Vec prev2 = UTF8_VEC_PREV(input, prev_input, 2);
+    Utf8Vec prev3 = UTF8_VEC_PREV(input, prev_input, 3);
+    Utf8Vec must23 = utf8_simd_must_be_2_3_continuation(prev2, prev3);
+    Utf8Vec must23_80 = UTF8_VEC_AND(must23, UTF8_VEC_SPLAT(0x80));
+
+    return UTF8_VEC_XOR(must23_80, sc);
+}
+
+/* Port of check_utf8_bytes(). Returns non-zero bytes where `input` is
+ * invalid, given the 16 bytes before it. */
+static ERTS_INLINE Utf8Vec utf8_simd_check_utf8_bytes(Utf8Vec input,
+                                                      Utf8Vec prev_input)
+{
+    Utf8Vec prev1 = UTF8_VEC_PREV(input, prev_input, 1);
+    Utf8Vec sc = utf8_simd_check_special_cases(input, prev1);
+
+    return utf8_simd_check_multibyte_lengths(input, prev_input, sc);
+}
+
+/* Port of is_incomplete(). Returns non-zero bytes if `input` ends in
+ * the middle of a sequence. max_array holds the last 16 entries of
+ * the array with that name in the original. */
+static ERTS_INLINE Utf8Vec utf8_simd_is_incomplete(Utf8Vec input)
+{
+    static const byte max_array[16] = {
+        255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 0xF0 - 1, 0xE0 - 1, 0xC0 - 1
+    };
+
+    return UTF8_VEC_GT_BITS(input, UTF8_VEC_LOAD(max_array));
+}
+
+/* Validates whole 64-byte blocks and stops at the first one with an
+ * error. Returns the number of bytes in the blocks before it. The last
+ * of those blocks may end in the middle of a sequence. The body of the
+ * loop is a port of check_next_input(). */
+static Uint utf8_simd_valid_blocks(const byte *bytes, Uint size)
+{
+    Utf8Vec prev_input_block = UTF8_VEC_SPLAT(0);
+    Utf8Vec prev_incomplete = UTF8_VEC_SPLAT(0);
+    Uint pos = 0;
+
+    while (size - pos >= 64) {
+        Utf8Vec in0 = UTF8_VEC_LOAD(bytes + pos);
+        Utf8Vec in1 = UTF8_VEC_LOAD(bytes + pos + 16);
+        Utf8Vec in2 = UTF8_VEC_LOAD(bytes + pos + 32);
+        Utf8Vec in3 = UTF8_VEC_LOAD(bytes + pos + 48);
+        Utf8Vec error;
+
+        if (UTF8_VEC_IS_ASCII(UTF8_VEC_OR(UTF8_VEC_OR(in0, in1),
+                                          UTF8_VEC_OR(in2, in3)))) {
+            /* All ASCII. This is only an error if the previous block
+             * ended in the middle of a sequence. */
+            error = prev_incomplete;
+        } else {
+            error = UTF8_VEC_OR(
+                UTF8_VEC_OR(utf8_simd_check_utf8_bytes(in0, prev_input_block),
+                            utf8_simd_check_utf8_bytes(in1, in0)),
+                UTF8_VEC_OR(utf8_simd_check_utf8_bytes(in2, in1),
+                            utf8_simd_check_utf8_bytes(in3, in2)));
+            prev_incomplete = utf8_simd_is_incomplete(in3);
+            prev_input_block = in3;
+        }
+        if (UTF8_VEC_ANY_BITS_SET_ANYWHERE(error)) {
+            break;
+        }
+        pos += 64;
+    }
+    return pos;
+}
+
+#endif /* ERTS_HAVE_UTF8_SIMD */
+
 static Uint utf8_valid_prefix(const byte *bytes, Uint size)
 {
-    return utf8_dfa_valid_prefix(bytes, size, 0);
+    Uint pos = 0;
+
+#if ERTS_HAVE_UTF8_SIMD
+    if (size >= 64) {
+        pos = utf8_boundary(bytes, utf8_simd_valid_blocks(bytes, size));
+    }
+#endif
+    return utf8_dfa_valid_prefix(bytes, size, pos);
 }
 
 #else /* !ARCH_64 */
