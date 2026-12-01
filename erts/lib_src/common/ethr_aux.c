@@ -146,6 +146,8 @@ x86_init(void)
 #endif
     /* bit 26 of edx is set if we have sse2 */
     ethr_runtime__.conf.have_sse2 = (edx & (1 << 26));
+    /* bit 9 of ecx is set if we have ssse3 */
+    ethr_runtime__.conf.have_ssse3 = (ecx & (1 << 9));
 
     /* check if we have extended feature set */
     eax = 0x80000000;

@@ -305,6 +305,10 @@ ETHR_PROTO_NORETURN__ ethr_fatal_error__(const char *file,
     ETHR_X86_RUNTIME_CONF_HAVE_META(sse2)
 #  define ETHR_X86_RUNTIME_CONF_HAVE_NO_SSE2__  \
     ETHR_X86_RUNTIME_CONF_HAVE_NO_META(sse2)
+#  define ETHR_X86_RUNTIME_CONF_HAVE_SSSE3__    \
+    ETHR_X86_RUNTIME_CONF_HAVE_META(ssse3)
+#  define ETHR_X86_RUNTIME_CONF_HAVE_NO_SSSE3__ \
+    ETHR_X86_RUNTIME_CONF_HAVE_NO_META(ssse3)
 #  define ETHR_X86_RUNTIME_CONF_HAVE_RDTSCP__   \
     ETHR_X86_RUNTIME_CONF_HAVE_META(rdtscp)
 #  define ETHR_X86_RUNTIME_CONF_HAVE_NO_RDTSCP__        \
@@ -348,6 +352,7 @@ typedef struct {
 #if defined(ETHR_X86_RUNTIME_CONF__)
     int have_dw_cmpxchg;
     int have_sse2;
+    int have_ssse3;
     int have_rdtscp;
     int have_constant_tsc;
     int have_tsc_reliable;

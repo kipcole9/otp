@@ -36,7 +36,10 @@
 #include "erl_unicode_normalize.h"
 
 /* The lookup algorithm for UTF-8 needs a byte shuffle. On x86 that is
- * SSSE3, which is not part of the x86-64 baseline. */
+ * SSSE3, which is not part of the x86-64 baseline. If the compiler does
+ * not target SSSE3, we compile the functions of the algorithm for it
+ * anyway, which gcc can do from version 4.9, and only call them if we
+ * detect SSSE3 at runtime. */
 #if (defined(__ARM_NEON) && defined(__aarch64__)) || defined(_M_ARM64)
 #  include <arm_neon.h>
 #  define ERTS_HAVE_UTF8_SIMD 1
@@ -45,6 +48,14 @@
 #  include <tmmintrin.h>
 #  define ERTS_HAVE_UTF8_SIMD 1
 #  define ERTS_UTF8_SIMD_SSSE3 1
+#elif (defined(__x86_64__) || defined(_M_X64)) && \
+      defined(ETHR_X86_RUNTIME_CONF_HAVE_SSSE3__) && \
+      (ERTS_AT_LEAST_GCC_VSN__(4, 9, 0) || defined(__clang__) || \
+       defined(_MSC_VER))
+#  include <tmmintrin.h>
+#  define ERTS_HAVE_UTF8_SIMD 1
+#  define ERTS_UTF8_SIMD_SSSE3 1
+#  define ERTS_UTF8_SIMD_AT_RUNTIME 1
 #else
 #  define ERTS_HAVE_UTF8_SIMD 0
 #endif
@@ -930,8 +941,8 @@ BIF_RETTYPE unicode_bin_is_7bit_1(BIF_ALIST_1)
  * point boundary at or before the first error. The caller passes the
  * rest to erts_analyze_utf8() to find out what the error is.
  *
- * On 64-bit platforms we use a shift-based DFA in plain C. Where the
- * compiler targets NEON or SSSE3, we first validate whole 64-byte
+ * On 64-bit platforms we use a shift-based DFA in plain C. On AArch64,
+ * and on x86-64 if the CPU has SSSE3, we first validate whole 64-byte
  * blocks with the lookup algorithm of Keiser and Lemire, ported from
  * simdjson and simdutf, and leave the rest to the DFA. Both are fast
  * because they do not branch on the data.
@@ -1218,9 +1229,26 @@ typedef __m128i Utf8Vec;
 
 #endif
 
+/* When we select the lookup algorithm at runtime, we compile its
+ * functions for SSSE3 and only call them if the CPU has it. We mark
+ * all of them, since a function can only be inlined into one that is
+ * compiled for the same instruction set. */
+#if defined(ERTS_UTF8_SIMD_AT_RUNTIME)
+#  if defined(__GNUC__) || defined(__clang__)
+#    define ERTS_ATTR_UTF8_SIMD __attribute__((__target__("ssse3")))
+#  else
+#    define ERTS_ATTR_UTF8_SIMD
+#  endif
+#  define ERTS_UTF8_SIMD_IS_ENABLED() ETHR_X86_RUNTIME_CONF_HAVE_SSSE3__
+#else
+#  define ERTS_ATTR_UTF8_SIMD
+#  define ERTS_UTF8_SIMD_IS_ENABLED() 1
+#endif
+
 /* Port of check_special_cases(). Each table maps a nibble of the
  * previous byte or of the byte itself to the errors that are possible
  * with it. An error has occurred where all three lookups allow it. */
+ERTS_ATTR_UTF8_SIMD
 static ERTS_INLINE Utf8Vec utf8_simd_check_special_cases(Utf8Vec input,
                                                          Utf8Vec prev1)
 {
@@ -1279,6 +1307,7 @@ static ERTS_INLINE Utf8Vec utf8_simd_check_special_cases(Utf8Vec input,
  * must be the second or third continuation byte of a sequence: the
  * byte two back is at least E0, or the byte three back is at least
  * F0. */
+ERTS_ATTR_UTF8_SIMD
 static ERTS_INLINE Utf8Vec utf8_simd_must_be_2_3_continuation(Utf8Vec prev2,
                                                               Utf8Vec prev3)
 {
@@ -1294,6 +1323,7 @@ static ERTS_INLINE Utf8Vec utf8_simd_must_be_2_3_continuation(Utf8Vec prev2,
  * where a continuation byte follows another. That is correct only
  * where must_be_2_3_continuation() says so, and the exclusive or
  * leaves the bit set where the two disagree. */
+ERTS_ATTR_UTF8_SIMD
 static ERTS_INLINE Utf8Vec
 utf8_simd_check_multibyte_lengths(Utf8Vec input, Utf8Vec prev_input,
                                   Utf8Vec sc)
@@ -1308,6 +1338,7 @@ utf8_simd_check_multibyte_lengths(Utf8Vec input, Utf8Vec prev_input,
 
 /* Port of check_utf8_bytes(). Returns non-zero bytes where `input` is
  * invalid, given the 16 bytes before it. */
+ERTS_ATTR_UTF8_SIMD
 static ERTS_INLINE Utf8Vec utf8_simd_check_utf8_bytes(Utf8Vec input,
                                                       Utf8Vec prev_input)
 {
@@ -1320,6 +1351,7 @@ static ERTS_INLINE Utf8Vec utf8_simd_check_utf8_bytes(Utf8Vec input,
 /* Port of is_incomplete(). Returns non-zero bytes if `input` ends in
  * the middle of a sequence. max_array holds the last 16 entries of
  * the array with that name in the original. */
+ERTS_ATTR_UTF8_SIMD
 static ERTS_INLINE Utf8Vec utf8_simd_is_incomplete(Utf8Vec input)
 {
     static const byte max_array[16] = {
@@ -1334,6 +1366,7 @@ static ERTS_INLINE Utf8Vec utf8_simd_is_incomplete(Utf8Vec input)
  * error. Returns the number of bytes in the blocks before it. The last
  * of those blocks may end in the middle of a sequence. The body of the
  * loop is a port of check_next_input(). */
+ERTS_ATTR_UTF8_SIMD
 static Uint utf8_simd_valid_blocks(const byte *bytes, Uint size)
 {
     Utf8Vec prev_input_block = UTF8_VEC_SPLAT(0);
@@ -1376,7 +1409,7 @@ static Uint utf8_valid_prefix(const byte *bytes, Uint size)
     Uint pos = 0;
 
 #if ERTS_HAVE_UTF8_SIMD
-    if (size >= 64) {
+    if (size >= 64 && ERTS_UTF8_SIMD_IS_ENABLED()) {
         pos = utf8_boundary(bytes, utf8_simd_valid_blocks(bytes, size));
     }
 #endif
